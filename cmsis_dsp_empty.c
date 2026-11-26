@@ -793,7 +793,8 @@ static uint8_t gyro_addr = 0x6B; /* probed address, 0x6B or 0x6A */
 #define SI2C_SCL_PORT  GPIO_I2C_IMU_SCL_PORT
 #define SI2C_SCL_PIN   GPIO_I2C_IMU_SCL_PIN
 #define SI2C_SCL_IOMUX GPIO_I2C_IMU_IOMUX_SCL
-#define SI2C_HALF()    delay_cycles(160) /* ~5 us half period -> ~100 kHz */
+/* 5 us half period at any CPU clock (160 cycles when the core ran at 32 MHz) */
+#define SI2C_HALF()    delay_cycles(CPUCLK_FREQ / 200000)
 
 static void si2cRelease(uint32_t iomux)
 {
@@ -1251,6 +1252,11 @@ static void gyroRun(void)
 #define F_BAND_TALL      (12)
 #define F_TILT_MAX_X10   (800) /* fluid: allow big tilts so the water can climb;
                                 * the drop mode keeps its 45 deg limit */
+#define F_CEIL_ROW       (12)  /* soft ceiling: no water above this row. Keep
+                                * the thin layer from slowly diffusing into a
+                                * full-screen mist (the band solver pumps it up
+                                * with "air" gravity otherwise). */
+#define F_CEIL_PUSH      (32)  /* Q8.8 downward nudge for particles above it */
 #define F_OMEGA         (486)
 #define F_VMAX          (1024)
 #define F_DEADBAND_X10  (30)
@@ -1263,7 +1269,8 @@ static void gyroRun(void)
 #define F_CENTER_K      (2)
 #define F_DAMP_DROP     (200)
 #define F_STOP_V        (4)
-#define FPS_PERIOD      (16000000UL) /* SysTick: 0.5 s at 32 MHz */
+#define FPS_PERIOD      (CPUCLK_FREQ / 5) /* SysTick reload: 0.2 s */
+#define FPS_WRAPS       (5)               /* 5 x 0.2 s = 1 s window */
 #define F_WATER         LCD_RGB565(0, 120, 255)
 #define F_BG            LCD_RGB565(0, 0, 0)
 
@@ -1281,6 +1288,8 @@ static uint8_t fshown[F_N][F_N];
 static uint8_t fage[F_N][F_N];   /* frames a cell has been empty, for render hysteresis */
 static int32_t fTopJ; /* first row that holds particles, minus a margin */
 static int16_t fGx;   /* gravity across the screen, from the IMU roll */
+static int16_t fDbgRel;       /* last relative roll, 0.1 deg (screen readout) */
+static int16_t fDbgRelShown; /* value currently drawn */
 static int16_t fGy;   /* gravity down/up the screen, from the IMU pitch
                        * (tray mode: both axes are zero when the board is
                        * held level, there is no fixed "down") */
@@ -1596,6 +1605,10 @@ static void fluidStep(void)
 
         nvx = fclamp(nvx, -F_VMAX, F_VMAX);
         nvy = fclamp(nvy, -F_VMAX, F_VMAX);
+        /* soft ceiling: push stray water back down before it films the screen */
+        if (fpy[p] < F_CEIL_ROW * 256) {
+            nvy += F_CEIL_PUSH;
+        }
 
         nx = fpx[p] + nvx;
         ny = fpy[p] + nvy;
@@ -1817,6 +1830,30 @@ static void dropRender(void)
 }
 #endif /* F_NP == 1 */
 
+/* PB14: re-run the gyro/attitude calibration in the fluid mode */
+static bool fButtonPressed(void)
+{
+    static uint32_t prev   = 0;
+    static bool     primed = false;
+    uint32_t        now    = DL_GPIO_readPins(
+        GPIO_BUTTONS_PORT, GPIO_BUTTONS_USER_BTN_4_PIN);
+
+    if (!primed) {
+        primed = true;
+        prev   = now;
+        return false;
+    }
+    if (prev != 0 && now == 0) {
+        delay_cycles(DELAY_MS(20));
+        now  = DL_GPIO_readPins(
+            GPIO_BUTTONS_PORT, GPIO_BUTTONS_USER_BTN_4_PIN);
+        prev = now;
+        return (now == 0);
+    }
+    prev = now;
+    return false;
+}
+
 /* Entry point of the demo: never returns */
 static void fluidRun(void)
 {
@@ -1832,6 +1869,7 @@ static void fluidRun(void)
     uint8_t  who      = 0;
     uint32_t fpsCnt   = 0;
     uint32_t fpsLast  = 0;
+    uint32_t fpsWraps = 0;
 
     lcdInit();
     lcdRect(0, 0, LCD_W - 1, LCD_H - 1, F_BG);
@@ -1850,12 +1888,27 @@ static void fluidRun(void)
         lcdText(0, 0, "NO IMU", LCD_RGB565(255, 0, 0), F_BG);
     }
 
-    /* FPS meter: core SysTick, polled, 0.5 s window. No interrupt. */
+    /* FPS meter: core SysTick, polled, 1 s window (5 x 0.2 s). No interrupt. */
     DL_SYSTICK_init(FPS_PERIOD);
     DL_SYSTICK_enable();
     fpsLast = DL_SYSTICK_getValue();
+    fDbgRelShown = 32767; /* force the first roll readout */
 
     while (1) {
+        /* PB14: re-calibrate in whatever attitude the board is held now */
+        if (fButtonPressed() && imuInit(&who)) {
+            lcdText(0, 0, "CAL", LCD_FG, LCD_BG);
+            gyroCalibrate(bias, accRef);
+            accelAngles(accRef[0], accRef[1], accRef[2], &roll0, &pitch0);
+            lcdRect(0, 0, 31, 7, F_BG);
+            fDbgRelShown = 32767;
+            DL_SYSTICK_init(FPS_PERIOD); /* restart the FPS window */
+            DL_SYSTICK_enable();
+            fpsLast = DL_SYSTICK_getValue();
+            fpsCnt   = 0;
+            fpsWraps = 0;
+        }
+
         /* Tray mode: roll -> x, pitch -> y, once per frame (the I2C read is
          * a few ms). Level = both components zero, so the drop keeps its
          * (damped) velocity and the board behaves like a horizontal tray.
@@ -1865,10 +1918,12 @@ static void fluidRun(void)
          * is flipped if the board is mounted the other way; then flip fGy).
          * 419/10000 ~ G*pi/1800 for G=24 in 0.1 deg units, clamped +-45 deg. */
         if (gyroReadData(acc, gyr)) {
+#if F_NP == 1
             int32_t roll10  = 0;
             int32_t pitch10 = 0;
             int32_t rel;
             int32_t relP;
+#endif
 
             if (!accFInit) {
                 accF[0]  = (int32_t) acc[0] << 8;
@@ -1881,6 +1936,7 @@ static void fluidRun(void)
                 }
             }
 
+#if F_NP == 1
             accelAngles(
                 accF[0] >> 8, accF[1] >> 8, accF[2] >> 8, &roll10, &pitch10);
 
@@ -1895,24 +1951,32 @@ static void fluidRun(void)
             rel  = (rel / F_GRAV_STEP_X10) * F_GRAV_STEP_X10; /* quantise to 0.3 deg steps: sub-step
                                   * sensor jitter never reaches the water */
             relP = (relP / F_GRAV_STEP_X10) * F_GRAV_STEP_X10;
-#if F_NP == 1
             rel  = fclamp(rel, -450, 450); /* drop: stay inside the bowl */
             relP = fclamp(relP, -450, 450);
+            fGx  = (int16_t)(-(rel * F_TILT_GAIN_X / 10000));
+            fGy  = (int16_t)(relP * F_TILT_GAIN_Y / 10000);
+            fDbgRel = (int16_t) rel; /* live roll readout on screen */
 #else
-            /* fluid: big tilts keep adding sideways gravity (arcade feel),
-             * so the water can climb past the middle of the screen */
-            rel  = fclamp(rel, -F_TILT_MAX_X10, F_TILT_MAX_X10);
-            relP = fclamp(relP, -F_TILT_MAX_X10, F_TILT_MAX_X10);
-#endif
+            /* In-plane gravity: the projection of gravity on the screen.
+             * Continuous for any board attitude - the atan2 roll wraps by
+             * 180 deg when the screen is held vertically, which is what
+             * pinned R at -800 and made both tilt directions look the same.
+             * 1 g = 4096 LSB at +-8 g; 35/4096 keeps the old sensitivity
+             * (45 deg -> 24.7). Screen right = -ay, screen down = -ax. */
+            int32_t ayF  = accF[1] >> 8;
+            int32_t axF  = accF[0] >> 8;
+            int32_t gxIn = -(ayF * 35) / 4096;
+            int32_t gyIn = -(axF * 35) / 4096;
 
-            /* Roll drives x. Fluid mode keeps a constant downward gravity so
-             * the water pools at the bottom (small pressure band, faster);
-             * the single-drop tray mode maps pitch to y instead. */
-            fGx = (int16_t)(-(rel * F_TILT_GAIN_X / 10000));
-#if F_NP == 1
-            fGy = (int16_t)(relP * F_TILT_GAIN_Y / 10000);
-#else
-            fGy = (int16_t) F_GRAVITY;
+            if (gxIn > -2 && gxIn < 2) { /* ~3 deg deadband */
+                gxIn = 0;
+            }
+            if (gyIn > -2 && gyIn < 2) {
+                gyIn = 0;
+            }
+            fGx = (int16_t) fclamp(gxIn, -43, 43);
+            fGy = (int16_t) fclamp(gyIn, -43, 43);
+            fDbgRel = (int16_t) fGx; /* screen readout: horizontal command */
 #endif
         }
 
@@ -1935,18 +1999,33 @@ static void fluidRun(void)
         fluidRender();
 #endif
 
-        /* FPS: the SysTick value only grows when it has reloaded (0.5 s) */
+        /* FPS: the SysTick value only grows when it has reloaded (0.2 s);
+         * five reloads make a 1 s window, so the number is frames/second */
         uint32_t fpsNow = DL_SYSTICK_getValue();
 
         fpsCnt++;
         if (fpsNow > fpsLast) {
-            int32_t fps = (int32_t)(fpsCnt * 2u);
+            if (++fpsWraps >= FPS_WRAPS) {
+                int32_t fps = (int32_t) fpsCnt;
 
-            lcdText(0, 0, "FPS", LCD_FG, LCD_BG);
-            lcdInt(24, 0, fps, 3, LCD_FG, LCD_BG);
-            fpsCnt = 0;
+                lcdText(0, 0, "FPS", LCD_FG, LCD_BG);
+                lcdInt(24, 0, fps, 3, LCD_FG, LCD_BG);
+                /* keep the roll readout visible even if water overdraws it */
+                lcdText(56, 0, "R", LCD_FG, LCD_BG);
+                lcdInt(64, 0, (int32_t) fDbgRel, 4, LCD_FG, LCD_BG);
+                fDbgRelShown = fDbgRel;
+                fpsCnt   = 0;
+                fpsWraps = 0;
+            }
         }
         fpsLast = fpsNow;
+
+        /* live roll readout (0.1 deg): confirms the tilt input is alive */
+        if (fDbgRel != fDbgRelShown) {
+            lcdText(56, 0, "R", LCD_FG, LCD_BG);
+            lcdInt(64, 0, (int32_t) fDbgRel, 4, LCD_FG, LCD_BG);
+            fDbgRelShown = fDbgRel;
+        }
     }
 }
 #endif /* FLUID_TEST */

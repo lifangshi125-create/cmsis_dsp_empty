@@ -11,6 +11,8 @@ const NP = parseInt(process.env.NP || '300', 10);
 
 const FLIP_KEEP = parseInt(process.env.FLIP || '230', 10); /* Q8.8 */
 const GX = parseInt(process.env.GX || '0', 10); /* sideways gravity, like tilt */
+const GX2 = parseInt(process.env.GX2 || String(GX), 10); /* after SWITCH frames */
+const SWITCH = parseInt(process.env.SWITCH || '0', 10);
 const GY = parseInt(process.env.GY || '24', 10); /* tray mode: 0 at level */
 const DAMP = parseInt(process.env.DAMP || '256', 10); /* Q8.8, 256 = none */
 const ITERS = parseInt(process.env.ITERS || '40', 10);
@@ -34,6 +36,7 @@ const px = new Int32Array(NP), py = new Int32Array(NP);
 const vx = new Int32Array(NP), vy = new Int32Array(NP);
 const ox = new Int32Array(NP), oy = new Int32Array(NP);
 const mask = new Uint8Array(N * N); /* 1 = cell holds at least one particle */
+const maskRaw = new Uint8Array(N * N); /* before dilation, for the gravity mask */
 const MASKED = process.env.MASK !== '0';
 
 const GRAV_MASKED = process.env.GMASK !== '0';
@@ -43,7 +46,7 @@ function isFluid(i, j) {
 }
 
 function hasParticle(i, j) {
-    return GRAV_MASKED ? mask[i * N + j] !== 0 : true;
+    return GRAV_MASKED ? maskRaw[i * N + j] !== 0 : true;
 }
 
 function sampleU(x, y) {
@@ -138,12 +141,22 @@ function step() {
     /* band optimisation: only the rows that hold particles (plus a margin)
      * take part in gravity, divergence and the pressure solve */
     let minRow = N - 1;
+    const rowCount = new Int32Array(N);
     mask.fill(0);
     for (let p = 0; p < NP; p++) {
-        minRow = Math.min(minRow, py[p] >> 8);
-        mask[clamp(px[p] >> 8, 0, N - 1) * N + clamp(py[p] >> 8, 0, N - 1)] = 1;
+        const r = clamp(py[p] >> 8, 0, N - 1);
+        rowCount[r]++;
+        mask[clamp(px[p] >> 8, 0, N - 1) * N + r] = 1;
+    }
+    const TOPK = parseInt(process.env.TOPK || '1', 10);
+    if (TOPK > 1) {
+        minRow = N - 1;
+        for (let j = 0; j < N; j++) if (rowCount[j] >= TOPK) { minRow = j; break; }
+    } else {
+        for (let p = 0; p < NP; p++) minRow = Math.min(minRow, py[p] >> 8);
     }
     const topJ = clamp(minRow - 2, 0, N - 1);
+    maskRaw.set(mask);
     /* dilate the mask by one cell: the surface moves, and a cell that is air
      * now can hold particles next frame - if it flickers between fluid and
      * air the pressure solve injects energy */
@@ -178,11 +191,12 @@ function step() {
         for (let j = topJ + 1; j < N; j++)
             if (hasParticle(i, j) || hasParticle(i, j - 1))
                 fv[i][j] = clamp(fv[i][j] + GY, -VMAX, VMAX);
-    if (GX !== 0)
+    const gxa = (stepCount >= SWITCH) ? GX2 : GX;
+    if (gxa !== 0)
         for (let i = 1; i < N; i++)
             for (let j = topJ; j < N; j++)
                 if (hasParticle(i, j) || hasParticle(i - 1, j))
-                    fu[i][j] = clamp(fu[i][j] + GX, -VMAX, VMAX);
+                    fu[i][j] = clamp(fu[i][j] + gxa, -VMAX, VMAX);
 
     for (let i = 0; i < N; i++)
         for (let j = topJ; j < N; j++)
@@ -225,6 +239,8 @@ function step() {
         const vgy = sampleV(px[p], py[p]);
         let nvx = clamp(vgx + rshr((vx[p] - ox[p]) * FLIP_KEEP, 8), -VMAX, VMAX);
         let nvy = clamp(vgy + rshr((vy[p] - oy[p]) * FLIP_KEEP, 8), -VMAX, VMAX);
+        const CEIL = parseInt(process.env.CEIL || "0", 10);
+        if (CEIL > 0 && py[p] < CEIL * 256) nvy += 32;
         let nx = px[p] + nvx, ny = py[p] + nvy;
         if (nx < 128) { nx = 128; nvx = 0; }
         if (nx > N * 256 - 128) { nx = N * 256 - 128; nvx = 0; }
