@@ -5,11 +5,14 @@
 const fs = require('fs');
 const zlib = require('zlib');
 
-const N = 32, GRAVITY = 24, VMAX = 1024;
+const N = parseInt(process.env.N || '32', 10), GRAVITY = 24, VMAX = 1024;
+const PREVIEW_SCALE = parseInt(process.env.SCALE || String(256 / N), 10);
 const NP = parseInt(process.env.NP || '300', 10);
 
 const FLIP_KEEP = parseInt(process.env.FLIP || '230', 10); /* Q8.8 */
 const GX = parseInt(process.env.GX || '0', 10); /* sideways gravity, like tilt */
+const GY = parseInt(process.env.GY || '24', 10); /* tray mode: 0 at level */
+const DAMP = parseInt(process.env.DAMP || '256', 10); /* Q8.8, 256 = none */
 const ITERS = parseInt(process.env.ITERS || '40', 10);
 const WARM = process.env.WARM !== '0';
 const OMEGA = parseInt(process.env.OMEGA || '256', 10); /* Q8.8, 256 = plain GS */
@@ -174,7 +177,7 @@ function step() {
     for (let i = 0; i < N; i++)
         for (let j = topJ + 1; j < N; j++)
             if (hasParticle(i, j) || hasParticle(i, j - 1))
-                fv[i][j] = clamp(fv[i][j] + GRAVITY, -VMAX, VMAX);
+                fv[i][j] = clamp(fv[i][j] + GY, -VMAX, VMAX);
     if (GX !== 0)
         for (let i = 1; i < N; i++)
             for (let j = topJ; j < N; j++)
@@ -207,6 +210,16 @@ function step() {
         for (let i = 0; i < N; i++)
             fv[i][j] = clamp(fv[i][j] - (fp[i][j] - fp[i][j - 1]), -VMAX, VMAX);
 
+    /* rest damping: 250/256 ~= 2 % per frame */
+    if (DAMP !== 256) {
+        for (let i = 0; i <= N; i++)
+            for (let j = topJ; j < N; j++)
+                fu[i][j] = rshr(fu[i][j] * DAMP, 8);
+        for (let i = 0; i < N; i++)
+            for (let j = topJ; j <= N; j++)
+                fv[i][j] = rshr(fv[i][j] * DAMP, 8);
+    }
+
     for (let p = 0; p < NP; p++) {
         const vgx = sampleU(px[p], py[p]);
         const vgy = sampleV(px[p], py[p]);
@@ -230,11 +243,48 @@ function step() {
     let energy = 0;
     for (let p = 0; p < NP; p++) energy += Math.abs(vx[p]) + Math.abs(vy[p]);
     if (++stepCount % 20 === 0) {
-        console.log(`  frame ${stepCount}: div=${maxDiv} p=${maxP} sum|v|=${energy}`);
+        /* mean row of the surface in the left and right thirds: with a tilt
+         * the two numbers must differ by roughly 30 * tan(angle) rows */
+        const surf = new Array(N).fill(N);
+        for (let p = 0; p < NP; p++) {
+            const i = clamp(px[p] >> 8, 0, N - 1);
+            const j = clamp(py[p] >> 8, 0, N - 1);
+            if (j < surf[i]) surf[i] = j;
+        }
+        let hl = 0, hr = 0;
+        for (let i = 0; i < 10; i++) { hl += surf[i]; hr += surf[N - 1 - i]; }
+        console.log(`  frame ${stepCount}: div=${maxDiv} p=${maxP} sum|v|=${energy}` +
+            ` surfL=${(hl / 10).toFixed(1)} surfR=${(hr / 10).toFixed(1)}` +
+            (NP <= 4 ? ` pos=${(px[0] / 256).toFixed(2)},${(py[0] / 256).toFixed(2)}` : ''));
     }
 }
 
 function init() {
+    if (process.env.ROW === '1') {
+        /* test: one row of water along the very bottom (same as firmware) */
+        const ox = [-96, -32, 32, 96], oy = [-64, -32, 0, 32, 64];
+        let n = 0;
+        for (let i = 0; i < Math.min(30, N - 1) && n < NP; i++)
+            for (let kx = 0; kx < 4 && n < NP; kx++)
+                for (let ky = 0; ky < 5 && n < NP; ky++) {
+                    px[n] = (i << 8) + 128 + ox[kx];
+                    py[n] = ((N - 1) << 8) + 64 + oy[ky];
+                    vx[n] = 0; vy[n] = 0;
+                    n++;
+                }
+        for (let i = 0; i < N; i++) { fp[i].fill(0); fd[i].fill(0); }
+        clearGrids();
+        return;
+    }
+    if (NP === 1) {
+        /* single drop: one particle in the middle of the screen */
+        px[0] = (N / 2) * 256 + 128;
+        py[0] = 8 * 256 + 128;
+        vx[0] = 0; vy[0] = 0;
+        for (let i = 0; i < N; i++) { fp[i].fill(0); fd[i].fill(0); }
+        clearGrids();
+        return;
+    }
     let n = 0;
     /* clean lattice: 30 columns x 10 rows, `per` particles per cell, so the
      * initial state has exactly uniform density */
@@ -300,7 +350,7 @@ const totalFrames = parseInt(process.env.FRAMES || '120', 10);
 let maxAbsFu = 0, maxAbsFv = 0, maxAbsP = 0;
 for (let f = 0; f <= totalFrames; f++) {
     if (frames.includes(f)) {
-        const total = renderPNG(`frame_${String(f).padStart(3, '0')}.png`, 4);
+        const total = renderPNG(`frame_${String(f).padStart(3, '0')}.png`, PREVIEW_SCALE);
         console.log(`frame ${f}: cells with water = ${total}`);
     }
     step();

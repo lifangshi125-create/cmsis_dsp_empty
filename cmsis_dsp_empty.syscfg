@@ -34,7 +34,7 @@ ProjectConfig.genLibCMSIS = true;
  * the S2 button already on the LaunchPad. */
 GPIO1.$name                              = "GPIO_BUTTONS";
 GPIO1.port                               = "PORTB";
-GPIO1.associatedPins.create(3);
+GPIO1.associatedPins.create(4);
 GPIO1.associatedPins[0].$name            = "USER_BTN_1";
 GPIO1.associatedPins[0].direction        = "INPUT";
 GPIO1.associatedPins[0].internalResistor = "PULL_UP";
@@ -47,6 +47,11 @@ GPIO1.associatedPins[2].$name            = "USER_BTN_3";
 GPIO1.associatedPins[2].direction        = "INPUT";
 GPIO1.associatedPins[2].internalResistor = "PULL_UP";
 GPIO1.associatedPins[2].assignedPin      = "21";
+/* Snake game button: start / pause / revive. Pin-to-GND, active low. */
+GPIO1.associatedPins[3].$name            = "USER_BTN_4";
+GPIO1.associatedPins[3].direction        = "INPUT";
+GPIO1.associatedPins[3].internalResistor = "PULL_UP";
+GPIO1.associatedPins[3].assignedPin      = "14";
 
 /* Link to the stepper driver board (ZDT / Emm42 closed loop), on the pins the
  * board labels A0/A1.
@@ -98,7 +103,7 @@ PWM1.PWM_CHANNEL_1.dutyCycle    = 7.5;
 SPI1.$name                      = "SPI_LCD";
 SPI1.frameFormat                = "MOTO3";  /* no hardware CS pin needed */
 SPI1.direction                  = "PICO";   /* output only - the TFT is write-only */
-SPI1.targetBitRate              = 8000000;
+SPI1.targetBitRate              = 16000000;
 SPI1.peripheral.$assign         = "SPI1";
 SPI1.peripheral.sclkPin.$assign = "PB9";
 SPI1.peripheral.mosiPin.$assign = "PB8";

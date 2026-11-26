@@ -242,8 +242,9 @@ static bool startStopPressed(void)
  * simply spins it at full speed for SERVO_RUN_MS and then stops it. */
 #define SERVO_RUN_MS        (5000)
 #define SERVO_TEST          (0)     /* 1 = sweep the servo (uses the PWM timer) */
+#define SNAKE_TEST          (0)     /* snake game: PB14 button + gyro flick turns */
 
-#if SERVO_TEST
+#if (SERVO_TEST || SNAKE_TEST)
 static void servoSetPulse(uint32_t microseconds)
 {
     uint32_t ticks = microseconds * 2; /* 2 MHz -> 0.5 us per tick */
@@ -273,8 +274,9 @@ static void servoSetPulse(uint32_t microseconds)
 #define IMU_TEST     (0) /* I2C bus scan at power up */
 #define FLUID_TEST   (1) /* FLIP water demo, tilt controlled */
 #define GYRO_TEST    (0) /* IMU963RA gyro readout on the LCD */
+/* SNAKE_TEST is defined next to the servo section (it needs servoSetPulse) */
 /* The LCD driver is needed by these, keep it compiled if any of them runs */
-#define LCD_ENABLED  (LCD_TEST || IMU_TEST || FLUID_TEST || GYRO_TEST)
+#define LCD_ENABLED  (LCD_TEST || IMU_TEST || FLUID_TEST || GYRO_TEST || SNAKE_TEST)
 
 #if LCD_ENABLED
 
@@ -757,7 +759,7 @@ static void imuTest(void)
 
 #endif /* IMU_TEST */
 
-#if (GYRO_TEST || FLUID_TEST)
+#if (GYRO_TEST || FLUID_TEST || SNAKE_TEST)
 /* ------------------------------ IMU963RA gyro ----------------------------
  * FIXED 2026-11-19: the six-axis part of the IMU963RA is an ST LSM6DSR,
  * NOT an InvenSense/MPU6050 part. The old code used the MPU6050 map
@@ -1203,13 +1205,65 @@ static void gyroRun(void)
  * apply gravity, P2G transfer, pressure projection (Gauss-Seidel), G2P with
  * the FLIP blend, advect, then repaint only the cells that changed.
  */
-#define F_N             (32)
-#define F_NP            (600)
-#define F_GRAVITY       (24)   /* cells / frame^2 */
-#define F_FLIP_KEEP     (230)  /* Q8.8, 0.9: keep 90 % of the particle velocity */
-#define F_PRESS_ITERS   (30)
-#define F_OMEGA         (486)  /* Q8.8, 1.9: SOR over-relaxation factor */
-#define F_VMAX          (1024) /* clamp: 4 cells per frame */
+/* ================= FLIP TUNING - every knob in one place =================
+ * Fluid feel:
+ *   F_GRAVITY       reference G (24) baked into the 419/10000 tilt scale.
+ *                   Tray mode has no fixed "down": both axes come from tilt.
+ *   F_FLIP_KEEP     Q8.8 FLIP/PIC blend: 256 = pure FLIP (lively, noisy),
+ *                   0 = pure PIC (calm, thick). 154 ~ 0.60.
+ *   F_PRESS_ITERS   pressure iterations: bigger = water holds its volume
+ *                   and rests flatter, but costs frame time.
+ *   F_OMEGA         SOR over-relaxation, Q8.8 (486 ~ 1.9). Leave alone.
+ *   F_VMAX          speed clamp, Q8.8 cells/frame (1024 = 4).
+ * Stillness (board level or barely tilted):
+ *   F_DEADBAND_X10  tilt deadband in 0.1 deg (30 = 3 deg): below this the
+ *                   board counts as level, sideways gravity is exactly 0.
+ *   F_GRAV_STEP_X10 gravity direction quantised to this step (0.1 deg),
+ *                   so sub-step sensor jitter never reaches the water.
+ *   F_TILT_GAIN_X   roll  -> gx scale (Q8.8 per 0.1 deg x 10000). Bigger =
+ *                   more travel left/right for the same tilt.
+ *   F_TILT_GAIN_Y   pitch -> gy scale (same units).
+ *   F_DAMP_LEVEL    grid velocity kept per frame while level (240/256):
+ *                   smaller = leftover motion freezes faster.
+ *   F_DAMP_FLOW     same while tilted and flowing (250/256).
+ *   F_ACCEL_SHIFT   accel low-pass: averages ~2^n frames. Bigger =
+ *                   smoother gravity, laggier tilt response.
+ * Bowl / single drop:
+ *   F_CENTER_K      Q8.8 spring towards the screen centre. Level -> the
+ *                   drop returns to the middle; tilted -> it settles at an
+ *                   offset and never reaches a wall (no corner sticking).
+ *                   Bigger = stiffer, smaller travel.
+ *   F_DAMP_DROP     velocity kept per frame for the drop (200/256).
+ *   F_STOP_V        speeds below this are snapped to 0: kills the last
+ *                   +-1 pixel of integer jitter at rest.
+ * Size / speed:
+ *   F_N             grid is F_N x F_N cells.  F_NP  particle count:
+ *                   fewer = faster, thinner water.
+ * LCD speed is NOT here: SPI1.targetBitRate in cmsis_dsp_empty.syscfg.
+ * ======================================================================= */
+#define F_N             (32)   /* 32 x 32 cells, 4 x 4 pixels each */
+#define F_CELL_PX       (LCD_W / F_N)
+#define F_NP            (600)  /* water particles (F_NP == 1 = single drop) */
+#define F_GRAVITY       (24)
+#define F_FLIP_KEEP     (154)
+#define F_PRESS_ITERS   (24)
+#define F_PRESS_ITERS_LOW (12) /* when the band is taller than 12 rows */
+#define F_BAND_TALL      (12)
+#define F_TILT_MAX_X10   (800) /* fluid: allow big tilts so the water can climb;
+                                * the drop mode keeps its 45 deg limit */
+#define F_OMEGA         (486)
+#define F_VMAX          (1024)
+#define F_DEADBAND_X10  (30)
+#define F_GRAV_STEP_X10 (3)
+#define F_TILT_GAIN_X   (545) /* roll -> gx: +30 % travel left/right */
+#define F_TILT_GAIN_Y   (419) /* pitch -> gy (unchanged) */
+#define F_DAMP_LEVEL    (240)
+#define F_DAMP_FLOW     (250)
+#define F_ACCEL_SHIFT   (2)
+#define F_CENTER_K      (2)
+#define F_DAMP_DROP     (200)
+#define F_STOP_V        (4)
+#define FPS_PERIOD      (16000000UL) /* SysTick: 0.5 s at 32 MHz */
 #define F_WATER         LCD_RGB565(0, 120, 255)
 #define F_BG            LCD_RGB565(0, 0, 0)
 
@@ -1224,9 +1278,12 @@ static int16_t fvx[F_NP], fvy[F_NP]; /* particle velocity, cells/frame */
 static int16_t fox[F_NP], foy[F_NP]; /* grid velocity sampled before P2G */
 static uint8_t fcount[F_N][F_N];
 static uint8_t fshown[F_N][F_N];
+static uint8_t fage[F_N][F_N];   /* frames a cell has been empty, for render hysteresis */
 static int32_t fTopJ; /* first row that holds particles, minus a margin */
-static int16_t fGx;   /* gravity across the screen, set from the IMU roll */
-static int16_t fGy = F_GRAVITY; /* gravity down the screen */
+static int16_t fGx;   /* gravity across the screen, from the IMU roll */
+static int16_t fGy;   /* gravity down/up the screen, from the IMU pitch
+                       * (tray mode: both axes are zero when the board is
+                       * held level, there is no fixed "down") */
 
 static int32_t fclamp(int32_t v, int32_t lo, int32_t hi)
 {
@@ -1414,7 +1471,7 @@ static void fdivergence(void)
     }
 }
 
-static void fpressure(void)
+static void fpressure(int32_t iters)
 {
     for (int32_t i = 0; i < F_N; i++) {
         for (int32_t j = 0; j < F_N; j++) {
@@ -1424,7 +1481,7 @@ static void fpressure(void)
 
     /* Gauss-Seidel with SOR, mirrors at the walls and at the top of the
      * fluid band (Neumann boundaries) */
-    for (int32_t k = 0; k < F_PRESS_ITERS; k++) {
+    for (int32_t k = 0; k < iters; k++) {
         for (int32_t i = 0; i < F_N; i++) {
             for (int32_t j = fTopJ; j < F_N; j++) {
                 int32_t pL = (i > 0) ? fp[i - 1][j] : fp[i][j];
@@ -1503,7 +1560,29 @@ static void fluidStep(void)
     }
 
     fdivergence();
-    fpressure();
+    /* adaptive: a tall band (water spread over the screen) is the expensive
+     * case; halve the iterations there instead of dropping below 10 fps */
+    fpressure(((F_N - fTopJ) > F_BAND_TALL) ? F_PRESS_ITERS_LOW
+                                            : F_PRESS_ITERS);
+
+    /* Rest damping: shave ~2 % off the grid velocities every frame. The
+     * pressure solve never cancels gravity perfectly at rest and the
+     * leftover velocities make single particles hop; this eats them.
+     * Real flow is far above 2 %/frame and feels unchanged. */
+    {
+        const int32_t dampK = (fGx == 0) ? F_DAMP_LEVEL : F_DAMP_FLOW; /* level: freeze fast */
+
+        for (int32_t i = 0; i <= F_N; i++) {
+            for (int32_t j = fTopJ; j < F_N; j++) {
+                fu[i][j] = (int16_t) frshr(fu[i][j] * dampK, 8);
+            }
+        }
+        for (int32_t i = 0; i < F_N; i++) {
+            for (int32_t j = fTopJ; j <= F_N; j++) {
+                fv[i][j] = (int16_t) frshr(fv[i][j] * dampK, 8);
+            }
+        }
+    }
 
     /* back to the particles: FLIP blend, then advect and collide with walls */
     for (int32_t p = 0; p < F_NP; p++) {
@@ -1547,23 +1626,32 @@ static void fluidStep(void)
 
 static void fluidInit(void)
 {
-    int32_t n = 0;
+#if F_NP == 1
+    /* one drop: a single particle in the upper middle of the screen */
+    fpx[0] = (int16_t)((F_N / 2) * 256 + 128);
+    fpy[0] = (int16_t)(8 * 256 + 128);
+    fvx[0] = 0;
+    fvy[0] = 0;
+#else
+    /* TEST: a single row of water along the very bottom of the screen.
+     * 30 columns x 20 particles per cell (4 x 5 sub-grid inside the cell),
+     * y stays inside 7936..8064 so nothing starts outside the wall. */
+    static const int16_t ox[4] = {-96, -32, 32, 96};
+    static const int16_t oy[5] = {-64, -32, 0, 32, 64};
+    int32_t              n     = 0;
 
-    /* a block of water in the bottom third: 30 x 10 cells, two particles
-     * per cell at a quarter-cell offset, so the density starts uniform */
-    for (int32_t j = 0; j < 10 && n < F_NP; j++) {
-        for (int32_t i = 0; i < 30 && n < F_NP; i++) {
-            for (int32_t k = 0; k < 2 && n < F_NP; k++) {
-                int32_t jx = (k & 1) ? 64 : -64;
-
-                fpx[n] = (int16_t)((i << 8) + 128 + jx);
-                fpy[n] = (int16_t)(((F_N - 1 - j) << 8) + 128 - 64);
+    for (int32_t i = 0; i < F_N - 1 && n < F_NP; i++) {
+        for (int32_t kx = 0; kx < 4 && n < F_NP; kx++) {
+            for (int32_t ky = 0; ky < 5 && n < F_NP; ky++) {
+                fpx[n] = (int16_t)((i << 8) + 128 + ox[kx]);
+                fpy[n] = (int16_t)(((F_N - 1) << 8) + 64 + oy[ky]);
                 fvx[n] = 0;
                 fvy[n] = 0;
                 n++;
             }
         }
     }
+#endif
 
     for (int32_t i = 0; i < F_N; i++) {
         for (int32_t j = 0; j < F_N; j++) {
@@ -1593,17 +1681,141 @@ static void fluidRender(void)
 
     for (int32_t i = 0; i < F_N; i++) {
         for (int32_t j = 0; j < F_N; j++) {
-            uint8_t on = (fcount[i][j] != 0) ? 1 : 0;
+            uint8_t on;
+
+            if (fcount[i][j] != 0) {
+                fage[i][j] = 0;
+                on         = 1;
+            } else {
+                /* Hysteresis: a cell that just emptied stays drawn for one
+                 * extra frame and is only erased after two empty frames.
+                 * Kills the black-hole flicker inside the water body. */
+                if (fage[i][j] < 255) {
+                    fage[i][j]++;
+                }
+                on = (fage[i][j] < 2) ? fshown[i][j] : 0;
+            }
 
             if (on != fshown[i][j]) {
-                lcdRect((uint16_t)(i * 4), (uint16_t)(j * 4),
-                    (uint16_t)(i * 4 + 3), (uint16_t)(j * 4 + 3),
+                lcdRect((uint16_t)(i * F_CELL_PX), (uint16_t)(j * F_CELL_PX),
+                    (uint16_t)(i * F_CELL_PX + F_CELL_PX - 1),
+                    (uint16_t)(j * F_CELL_PX + F_CELL_PX - 1),
                     on ? F_WATER : F_BG);
                 fshown[i][j] = on;
             }
         }
     }
 }
+
+#if F_NP == 1
+/* ------------------------- single-drop mode (one pixel) ------------------
+ * A single particle inside the FLIP grid does not behave like a falling
+ * drop: gravity is applied to the whole band, so the phantom "fluid"
+ * cushions it and it drifts down slowly. With one particle there is nothing
+ * to conserve, so integrate the drop directly: v += g, damp, move, stop at
+ * the walls. It is drawn as one pixel (Q8.8 cells >> 6 = pixels).
+ */
+static int16_t fDropX = -1;
+static int16_t fDropY = -1;
+
+/* stick figure rotated 90 deg to the right: 12x8, bit 11 is the leftmost
+ * pixel of each row (head on the right) */
+static const uint16_t dropSprite[8] = {
+    0x010, 0xC10, 0x317, 0x0FF, 0x0FF, 0x317, 0xC10, 0x010,
+};
+
+/* Draw the figure in ONE window: set pixels in `colour`, the rest black, so
+ * the sprite carries its own eraser and leaves no trail. */
+static void lcdSprite(int32_t x, int32_t y, uint16_t colour)
+{
+    uint8_t hi  = (uint8_t)(colour >> 8);
+    uint8_t lo  = (uint8_t) colour;
+    uint8_t bhi = (uint8_t)(F_BG >> 8);
+    uint8_t blo = (uint8_t) F_BG;
+
+    lcdWindow(
+        (uint16_t) x, (uint16_t) y, (uint16_t)(x + 11), (uint16_t)(y + 7));
+    lcdCmd(0x2C); /* memory write */
+    DL_GPIO_setPins(GPIO_TFT_PORT, GPIO_TFT_DC_PIN);
+
+    for (int32_t r = 0; r < 8; r++) {
+        uint16_t bits = dropSprite[r];
+
+        for (int32_t c = 0; c < 12; c++) {
+            if (bits & (0x800 >> c)) {
+                DL_SPI_transmitDataBlocking8(SPI_LCD_INST, hi);
+                DL_SPI_transmitDataBlocking8(SPI_LCD_INST, lo);
+            } else {
+                DL_SPI_transmitDataBlocking8(SPI_LCD_INST, bhi);
+                DL_SPI_transmitDataBlocking8(SPI_LCD_INST, blo);
+            }
+        }
+    }
+    lcdWaitIdle();
+}
+
+static void dropStep(void)
+{
+    /* bowl: a weak spring towards the screen centre, so the drop comes back
+     * to the middle when level and settles at a tilt-dependent offset
+     * instead of running into a wall/corner */
+    const int32_t cx = (F_N / 2) * 256; /* Q8.8 cell coordinates */
+    const int32_t cy = (F_N / 2) * 256;
+    int32_t       ax = (int32_t) fGx -
+        frshr(((int32_t) fpx[0] - cx) * F_CENTER_K, 8);
+    int32_t       ay = (int32_t) fGy -
+        frshr(((int32_t) fpy[0] - cy) * F_CENTER_K, 8);
+
+    fvx[0] = (int16_t) fclamp((int32_t) fvx[0] + ax, -F_VMAX, F_VMAX);
+    fvy[0] = (int16_t) fclamp((int32_t) fvy[0] + ay, -F_VMAX, F_VMAX);
+    fvx[0] = (int16_t) frshr((int32_t) fvx[0] * F_DAMP_DROP, 8);
+    fvy[0] = (int16_t) frshr((int32_t) fvy[0] * F_DAMP_DROP, 8);
+    if (fvx[0] > -F_STOP_V && fvx[0] < F_STOP_V) {
+        fvx[0] = 0;
+    }
+    if (fvy[0] > -F_STOP_V && fvy[0] < F_STOP_V) {
+        fvy[0] = 0;
+    }
+
+    fpx[0] = (int16_t)((int32_t) fpx[0] + fvx[0]);
+    fpy[0] = (int16_t)((int32_t) fpy[0] + fvy[0]);
+
+    if (fpx[0] < 128) {
+        fpx[0] = 128;
+        fvx[0] = 0;
+    } else if (fpx[0] > F_N * 256 - 128) {
+        fpx[0] = F_N * 256 - 128;
+        fvx[0] = 0;
+    }
+    if (fpy[0] < 128) {
+        fpy[0] = 128;
+        fvy[0] = 0;
+    } else if (fpy[0] > F_N * 256 - 128) {
+        fpy[0] = F_N * 256 - 128;
+        fvy[0] = 0;
+    }
+}
+
+static void dropRender(void)
+{
+    /* one pixel = 256/F_CELL_PX Q8.8 units (cells are F_CELL_PX pixels) */
+    int32_t dotX = fclamp(fpx[0] / (256 / F_CELL_PX), 0, LCD_W - 1);
+    int32_t dotY = fclamp(fpy[0] / (256 / F_CELL_PX), 0, LCD_H - 1);
+    int32_t sx   = fclamp(dotX - 6, 0, LCD_W - 12); /* centre the figure */
+    int32_t sy   = fclamp(dotY - 4, 0, LCD_H - 8);
+
+    if (sx == fDropX && sy == fDropY) {
+        return;
+    }
+    if (fDropX >= 0) {
+        lcdRect((uint16_t) fDropX, (uint16_t) fDropY,
+            (uint16_t)(fDropX + 11), (uint16_t)(fDropY + 7), F_BG);
+    }
+    lcdSprite(sx, sy, F_WATER);
+    fDropX = (int16_t) sx;
+    fDropY = (int16_t) sy;
+}
+#endif /* F_NP == 1 */
 
 /* Entry point of the demo: never returns */
 static void fluidRun(void)
@@ -1616,8 +1828,10 @@ static void fluidRun(void)
     int32_t accRef[3] = {0, 0, 0}; /* gravity vector at power up */
     int32_t roll0     = 0; /* attitude when the demo started = "level" */
     int32_t pitch0    = 0;
-    bool    accFInit  = false;
-    uint8_t who       = 0;
+    bool     accFInit = false;
+    uint8_t  who      = 0;
+    uint32_t fpsCnt   = 0;
+    uint32_t fpsLast  = 0;
 
     lcdInit();
     lcdRect(0, 0, LCD_W - 1, LCD_H - 1, F_BG);
@@ -1636,16 +1850,25 @@ static void fluidRun(void)
         lcdText(0, 0, "NO IMU", LCD_RGB565(255, 0, 0), F_BG);
     }
 
+    /* FPS meter: core SysTick, polled, 0.5 s window. No interrupt. */
+    DL_SYSTICK_init(FPS_PERIOD);
+    DL_SYSTICK_enable();
+    fpsLast = DL_SYSTICK_getValue();
+
     while (1) {
-        /* Roll -> horizontal gravity, once per frame (the I2C read is a few
-         * ms). The water must run towards the side that is LOWER; the test on
-         * the board showed right side down -> ROLL negative, so flip the sign:
-         *   gx = -(G * sin(roll)), gy = G * cos(roll)
-         * with 419/10000 ~ 24*pi/1800 for small angles and a +-45 deg clamp. */
+        /* Tray mode: roll -> x, pitch -> y, once per frame (the I2C read is
+         * a few ms). Level = both components zero, so the drop keeps its
+         * (damped) velocity and the board behaves like a horizontal tray.
+         * Roll sign: measured on the board, right side down -> ROLL negative
+         * and the drop must go right, hence the minus below.
+         * Pitch sign: top edge down -> PITCH negative -> drop goes up (screen
+         * is flipped if the board is mounted the other way; then flip fGy).
+         * 419/10000 ~ G*pi/1800 for G=24 in 0.1 deg units, clamped +-45 deg. */
         if (gyroReadData(acc, gyr)) {
             int32_t roll10  = 0;
             int32_t pitch10 = 0;
             int32_t rel;
+            int32_t relP;
 
             if (!accFInit) {
                 accF[0]  = (int32_t) acc[0] << 8;
@@ -1654,21 +1877,43 @@ static void fluidRun(void)
                 accFInit = true;
             } else {
                 for (int32_t i = 0; i < 3; i++) {
-                    accF[i] += (((int32_t) acc[i] << 8) - accF[i]) >> 3;
+                    accF[i] += (((int32_t) acc[i] << 8) - accF[i]) >> F_ACCEL_SHIFT; /* was >>3: 8-frame lag made tilt feel slow; >>2 = ~4 frames, deadband below still eats the jitter */
                 }
             }
 
             accelAngles(
                 accF[0] >> 8, accF[1] >> 8, accF[2] >> 8, &roll10, &pitch10);
 
-            rel = roll10 - roll0;
-            if (rel > -4 && rel < 4) {
+            rel  = roll10 - roll0;
+            relP = pitch10 - pitch0;
+            if (rel > -F_DEADBAND_X10 && rel < F_DEADBAND_X10) { /* 3 deg deadband (user choice): smaller tilts count as level, no sideways gravity at all */
                 rel = 0; /* deadband: sensor noise must not push the water */
             }
-            rel = fclamp(rel, -450, 450);
+            if (relP > -F_DEADBAND_X10 && relP < F_DEADBAND_X10) {
+                relP = 0;
+            }
+            rel  = (rel / F_GRAV_STEP_X10) * F_GRAV_STEP_X10; /* quantise to 0.3 deg steps: sub-step
+                                  * sensor jitter never reaches the water */
+            relP = (relP / F_GRAV_STEP_X10) * F_GRAV_STEP_X10;
+#if F_NP == 1
+            rel  = fclamp(rel, -450, 450); /* drop: stay inside the bowl */
+            relP = fclamp(relP, -450, 450);
+#else
+            /* fluid: big tilts keep adding sideways gravity (arcade feel),
+             * so the water can climb past the middle of the screen */
+            rel  = fclamp(rel, -F_TILT_MAX_X10, F_TILT_MAX_X10);
+            relP = fclamp(relP, -F_TILT_MAX_X10, F_TILT_MAX_X10);
+#endif
 
-            fGx = (int16_t)(-(rel * 419 / 10000));
-            fGy = (int16_t)(F_GRAVITY - ((int32_t) fGx * fGx) / 48);
+            /* Roll drives x. Fluid mode keeps a constant downward gravity so
+             * the water pools at the bottom (small pressure band, faster);
+             * the single-drop tray mode maps pitch to y instead. */
+            fGx = (int16_t)(-(rel * F_TILT_GAIN_X / 10000));
+#if F_NP == 1
+            fGy = (int16_t)(relP * F_TILT_GAIN_Y / 10000);
+#else
+            fGy = (int16_t) F_GRAVITY;
+#endif
         }
 
         if (startStopPressed()) {
@@ -1680,11 +1925,343 @@ static void fluidRun(void)
             stir = -stir;
         }
 
+#if F_NP == 1
+        dropStep();
+        dropRender();
+        delay_cycles(DELAY_MS(10)); /* ~100 fps: the loop is otherwise fast
+                                     * enough to blur the motion */
+#else
         fluidStep();
         fluidRender();
+#endif
+
+        /* FPS: the SysTick value only grows when it has reloaded (0.5 s) */
+        uint32_t fpsNow = DL_SYSTICK_getValue();
+
+        fpsCnt++;
+        if (fpsNow > fpsLast) {
+            int32_t fps = (int32_t)(fpsCnt * 2u);
+
+            lcdText(0, 0, "FPS", LCD_FG, LCD_BG);
+            lcdInt(24, 0, fps, 3, LCD_FG, LCD_BG);
+            fpsCnt = 0;
+        }
+        fpsLast = fpsNow;
     }
 }
 #endif /* FLUID_TEST */
+
+#if SNAKE_TEST
+/* -------------------------------- snake game -----------------------------
+ * 16 x 15 playfield of 8x8 cells (the top 8 pixels hold the score).
+ * PB14 (USER_BTN_4): start / pause / resume / revive.
+ * Control: flick the board left or right. The change of the gyro rate
+ * (angular acceleration) above S_TURN_ACCEL turns the snake 90 degrees. A
+ * right-side-down flick makes gx negative (the same sign convention as the
+ * water test), which turns the snake clockwise. S_TURN_COOL frames of
+ * cooldown stop the return swing from triggering a second turn.
+ */
+#define S_CELL        (8)
+#define S_COLS        (16)
+#define S_ROWS        (15)
+#define S_TOP         (8) /* first playfield pixel row, score above it */
+#define S_MAXLEN      (S_COLS * S_ROWS)
+#define S_STEP_FRAMES (14)  /* moves every ~14 x 10 ms */
+#define S_TURN_ACCEL  (600) /* gyro LSB change per 10 ms sample */
+#define S_TURN_COOL   (30)  /* frames (~300 ms) between turns */
+#define S_SHAKE_FRAMES (12)      /* food: ~120 ms in each direction */
+#define S_LOSE_SHAKE_FRAMES (25) /* game over: longer swing each way */
+#define S_BG          LCD_RGB565(0, 0, 0)
+#define S_BODY        LCD_RGB565(0, 180, 0)
+#define S_HEAD        LCD_RGB565(160, 255, 160)
+#define S_FOOD        LCD_RGB565(255, 60, 60)
+
+enum { S_READY = 0, S_RUNNING, S_PAUSED, S_OVER };
+
+static int16_t  sBodyX[S_MAXLEN];
+static int16_t  sBodyY[S_MAXLEN];
+static uint8_t  sOcc[S_COLS][S_ROWS];
+static uint16_t sHead, sTail, sLen;
+static uint8_t  sDir, sNextDir;
+static int16_t  sFoodX, sFoodY;
+static uint16_t sScore;
+static uint32_t sRng = 12345u;
+static uint8_t  sState = S_READY;
+static uint8_t  sServoPhase;   /* 0 idle, 1 one way, 2 the other way */
+static int16_t  sServoTimer;   /* frames left in the current phase */
+static int16_t  sServoCount;   /* half swings left */
+static int16_t  sServoFrames;  /* frames per half swing */
+
+/* Start a non-blocking servo swing: `halfSwings` half cycles of `frames`
+ * each, full speed both ways (2000 us / 1000 us). */
+static void sServoShake(int16_t halfSwings, int16_t frames)
+{
+    servoSetPulse(SERVO_DRIVE_US);
+    sServoPhase  = 1;
+    sServoCount  = halfSwings;
+    sServoFrames = frames;
+    sServoTimer  = frames;
+}
+
+static void sServoStop(void)
+{
+    servoSetPulse(SERVO_STOP_US);
+    sServoPhase = 0;
+    sServoCount = 0;
+    sServoTimer = 0;
+}
+
+static void sCell(int32_t x, int32_t y, uint16_t colour)
+{
+    uint16_t px = (uint16_t)(x * S_CELL);
+    uint16_t py = (uint16_t)(S_TOP + y * S_CELL);
+
+    lcdRect(px, py, (uint16_t)(px + S_CELL - 1),
+        (uint16_t)(py + S_CELL - 1), colour);
+}
+
+static void sDrawScore(void)
+{
+    lcdText(0, 0, "S", LCD_FG, LCD_BG);
+    lcdInt(16, 0, (int32_t) sScore, 3, LCD_FG, LCD_BG);
+}
+
+static void sPlaceFood(void)
+{
+    for (int32_t tries = 0; tries < 500; tries++) {
+        int32_t x;
+        int32_t y;
+
+        sRng = sRng * 1103515245u + 12345u;
+        x    = (int32_t)((sRng >> 16) % S_COLS);
+        sRng = sRng * 1103515245u + 12345u;
+        y    = (int32_t)((sRng >> 16) % S_ROWS);
+        if (!sOcc[x][y]) {
+            sFoodX = (int16_t) x;
+            sFoodY = (int16_t) y;
+            return;
+        }
+    }
+    /* nearly full board: take the first free cell */
+    for (int32_t x = 0; x < S_COLS; x++) {
+        for (int32_t y = 0; y < S_ROWS; y++) {
+            if (!sOcc[x][y]) {
+                sFoodX = (int16_t) x;
+                sFoodY = (int16_t) y;
+                return;
+            }
+        }
+    }
+}
+
+static void sReset(void)
+{
+    for (int32_t x = 0; x < S_COLS; x++) {
+        for (int32_t y = 0; y < S_ROWS; y++) {
+            sOcc[x][y] = 0;
+        }
+    }
+    sTail     = 0;
+    sHead     = 2;
+    sLen      = 3;
+    sBodyX[0] = 7;
+    sBodyY[0] = 7;
+    sBodyX[1] = 8;
+    sBodyY[1] = 7;
+    sBodyX[2] = 9;
+    sBodyY[2] = 7;
+    sOcc[7][7] = sOcc[8][7] = sOcc[9][7] = 1;
+    sDir     = 0; /* right */
+    sNextDir = 0;
+    sScore   = 0;
+    sServoStop(); /* a revive cancels any swing still running */
+    sPlaceFood();
+}
+
+static void sRedraw(void)
+{
+    lcdRect(0, 0, LCD_W - 1, LCD_H - 1, S_BG);
+    sDrawScore();
+    for (uint16_t i = 0; i < sLen; i++) {
+        uint16_t k = (uint16_t)((sTail + i) % S_MAXLEN);
+
+        sCell(sBodyX[k], sBodyY[k], (uint16_t)(i + 1 == sLen) ? S_HEAD : S_BODY);
+    }
+    sCell(sFoodX, sFoodY, S_FOOD);
+}
+
+static void sStep(void)
+{
+    static const int8_t dx[4] = {1, 0, -1, 0};
+    static const int8_t dy[4] = {0, 1, 0, -1};
+    int32_t nx = (int32_t) sBodyX[sHead] + dx[sDir];
+    int32_t ny = (int32_t) sBodyY[sHead] + dy[sDir];
+    bool    eat;
+
+    if (nx < 0 || nx >= S_COLS || ny < 0 || ny >= S_ROWS || sOcc[nx][ny]) {
+        sState = S_OVER;
+        lcdText(48, 80, "LOSE", LCD_FG, LCD_BG);
+        /* three big left-right swings */
+        sServoShake(6, S_LOSE_SHAKE_FRAMES);
+        return;
+    }
+
+    eat = (nx == sFoodX && ny == sFoodY);
+    if (!eat) {
+        int32_t tx = sBodyX[sTail];
+        int32_t ty = sBodyY[sTail];
+
+        sOcc[tx][ty] = 0;
+        sCell(tx, ty, S_BG);
+        sTail = (uint16_t)((sTail + 1) % S_MAXLEN);
+    } else if (sLen < S_MAXLEN) {
+        sLen++;
+    }
+
+    sCell(sBodyX[sHead], sBodyY[sHead], S_BODY); /* old head becomes body */
+    sHead         = (uint16_t)((sHead + 1) % S_MAXLEN);
+    sBodyX[sHead] = (int16_t) nx;
+    sBodyY[sHead] = (int16_t) ny;
+    sOcc[nx][ny]  = 1;
+    sCell(nx, ny, S_HEAD);
+
+    if (eat) {
+        sScore++;
+        sDrawScore();
+        sPlaceFood();
+        sCell(sFoodX, sFoodY, S_FOOD);
+        /* one left-right shake on PA27 (non-blocking) */
+        sServoShake(2, S_SHAKE_FRAMES);
+    }
+}
+
+/* PB14: start / pause / resume / revive */
+static bool sButtonPressed(void)
+{
+    static uint32_t prev   = 0;
+    static bool     primed = false;
+    uint32_t        now = DL_GPIO_readPins(
+        GPIO_BUTTONS_PORT, GPIO_BUTTONS_USER_BTN_4_PIN);
+
+    if (!primed) {
+        primed = true;
+        prev   = now;
+        return false;
+    }
+    if (prev != 0 && now == 0) {
+        delay_cycles(DELAY_MS(20)); /* debounce */
+        now  = DL_GPIO_readPins(
+            GPIO_BUTTONS_PORT, GPIO_BUTTONS_USER_BTN_4_PIN);
+        prev = now;
+        return (now == 0);
+    }
+    prev = now;
+    return false;
+}
+
+/* Entry point of the game: never returns */
+static void snakeRun(void)
+{
+    int16_t  acc[3]    = {0, 0, 0};
+    int16_t  gyr[3]    = {0, 0, 0};
+    int32_t  bias[3]   = {0, 0, 0};
+    int32_t  accRef[3] = {0, 0, 0};
+    uint8_t  who       = 0;
+    bool     imuOk;
+    bool     firstGyro = true;
+    int32_t  prevGx    = 0;
+    int32_t  cool      = 0;
+    uint32_t frame     = 0;
+
+    lcdInit();
+    lcdRect(0, 0, LCD_W - 1, LCD_H - 1, S_BG);
+
+    imuOk = imuInit(&who);
+    if (imuOk) {
+        lcdText(0, 0, "CAL", LCD_FG, LCD_BG); /* keep the board still */
+        gyroCalibrate(bias, accRef);
+        lcdRect(0, 0, 31, 7, S_BG);
+    }
+
+    sReset();
+    sRedraw();
+
+    /* servo on PA27: hold the stop pulse until a food is eaten */
+    DL_TimerG_startCounter(PWM_SERVO_INST);
+    servoSetPulse(SERVO_STOP_US);
+
+    lcdText(44, 80, "START", LCD_FG, LCD_BG);
+
+    while (1) {
+        if (sButtonPressed()) {
+            switch (sState) {
+            case S_READY:
+                sState = S_RUNNING;
+                sRedraw();
+                break;
+            case S_RUNNING:
+                sState = S_PAUSED;
+                lcdText(44, 80, "PAUSE", LCD_FG, LCD_BG);
+                break;
+            case S_PAUSED:
+                sState = S_RUNNING;
+                sRedraw();
+                break;
+            default: /* S_OVER: revive */
+                sReset();
+                sState = S_RUNNING;
+                sRedraw();
+                break;
+            }
+        }
+
+        if (imuOk && gyroReadData(acc, gyr)) {
+            int32_t gx  = (int32_t) gyr[0] - bias[0];
+            int32_t dgx = firstGyro ? 0 : (gx - prevGx);
+
+            firstGyro = false;
+            prevGx    = gx;
+            if (cool > 0) {
+                cool--;
+            }
+            if (sState == S_RUNNING && cool == 0 &&
+                (dgx > S_TURN_ACCEL || dgx < -S_TURN_ACCEL)) {
+                /* right-side-down flick -> gx negative -> clockwise */
+                sNextDir = (uint8_t)((sDir + ((dgx < 0) ? 1 : 3)) & 3);
+                cool     = S_TURN_COOL;
+            }
+        }
+
+        /* servo wiggle: alternate directions until the half swings run out */
+        if (sServoTimer > 0) {
+            sServoTimer--;
+            if (sServoTimer == 0) {
+                sServoCount--;
+                if (sServoCount > 0) {
+                    if (sServoPhase == 1) {
+                        servoSetPulse(1000); /* reverse direction */
+                        sServoPhase = 2;
+                    } else {
+                        servoSetPulse(SERVO_DRIVE_US);
+                        sServoPhase = 1;
+                    }
+                    sServoTimer = sServoFrames;
+                } else {
+                    sServoStop();
+                }
+            }
+        }
+
+        if (sState == S_RUNNING && ++frame >= S_STEP_FRAMES) {
+            frame = 0;
+            sDir  = sNextDir;
+            sStep();
+        }
+
+        delay_cycles(DELAY_MS(10));
+    }
+}
+#endif /* SNAKE_TEST */
 
 #endif /* LCD_ENABLED */
 
@@ -1701,6 +2278,10 @@ int main(void)
 
 #if FLUID_TEST
     fluidRun(); /* FLIP water demo: never returns */
+#endif
+
+#if SNAKE_TEST
+    snakeRun(); /* snake game: never returns */
 #endif
 
 #if LCD_TEST
